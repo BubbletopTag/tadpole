@@ -387,6 +387,20 @@ fi
 [ -d "$SYSROOT/flags" ] && [ ! -e "$SYSROOT/flags/poweron" ] && \
     : > "$SYSROOT/flags/poweron" 2>/dev/null
 
+# NO TSLIB, SAID THE FIRMWARE'S OWN WAY.
+#
+# guest() below makes tslib's setup fail so Brio uses its own touch path. But
+# Brio only finds that out after loading libts.so, and it then unloads it from
+# the button thread while the main thread is loading libAudio.so. This uClibc
+# keeps a pointer into what was unloaded, and the next symbol lookup faults at
+# ld-uClibc.so.0+0x1a4c before any title is up. It depends on timing, so it
+# came and went: 2 of 8 boots without this flag, 0 of 8 with it. With it, Brio
+# never loads libts.so at all.
+if [ -d "$SYSROOT/flags" ]; then
+    if [ -n "${TADPOLE_TSLIB:-}" ]; then rm -f "$SYSROOT/flags/notslib"
+    else : > "$SYSROOT/flags/notslib" 2>/dev/null; fi
+fi
+
 CRASHDIR="${TADPOLE_CRASHDIR:-${XDG_STATE_HOME:-$HOME/.local/state}/tadpole/crashes/$(date +%Y%m%d-%H%M%S)}"
 mkdir -p "$CRASHDIR" 2>/dev/null || CRASHDIR="$TADPOLE_DIR"
 export TADPOLE_CRASHDIR="$CRASHDIR"
@@ -432,6 +446,38 @@ guest() {
            ${TADPOLE_LOG:+-E TADPOLE_LOG="$TADPOLE_LOG"} \
            -E TADPOLE_CRASHDIR="$CRASHDIR" \
            "$bin" "$@" )
+}
+
+# CLEAN LAUNCHES. A title whose meta.inf says CleanLaunch=1 (LeapSchool Reading)
+# is not loaded by the AppManager that was asked for it. That one writes the
+# command to /tmp/bam-wrapper, exits 42, and leaves the device's /usr/bin/app
+# loop to run it in a fresh process. Nothing here did, so the title was a black
+# screen that "exited" every time.
+#
+#   run_appmanager HOME [APP PLAYER]    HOME=1 goes back to the home screen
+#                                       after the title, as the device does
+run_appmanager() {
+    local home="$1" rc bapp bplayer bamw="$SYSROOT/tmp/bam-wrapper"
+    shift
+    while :; do
+        rc=0; guest /LF/Base/bin/AppManager "$@" || rc=$?
+        [ "$rc" = 42 ] && [ -s "$bamw" ] || return "$rc"
+        read -r _ bapp bplayer _ < "$bamw" || true
+        case "$bapp" in /LF/*) ;; *) return "$rc" ;; esac
+        if [ -e "$SYSROOT/tmp/play_trans_clean" ]; then
+            rm -f "$SYSROOT/tmp/play_trans_clean"
+            : > "$SYSROOT/tmp/clean_ready"
+        fi
+        echo "=== clean launch — $bapp ==="
+        rc=0; guest /LF/Base/bin/AppManager "$bapp" "${bplayer:-0}" || rc=$?
+        # AFTER the run, never before: the new AppManager looks for this file
+        # to know it IS the clean launch. Without it, it just asks for another.
+        rm -f "$bamw"
+        # Only on 42: a closed window kills the guest too, and that must end
+        # the script rather than boot the home screen behind it.
+        [ "$home" = 1 ] && [ "$rc" = 42 ] || return "$rc"
+        set --
+    done
 }
 
 # THIS USED TO DRAW THE BOOT LOGO HERE, and the only reason nobody minded is
@@ -593,7 +639,7 @@ case "$mode" in
                 # when it is given nothing to run, so passing a path both
                 # launches the title and skips the home screen — no shim hook,
                 # no substitution, no reading anyone else's ABI.
-                guest /LF/Base/bin/AppManager "$guestpath" "$pid" ;;
+                run_appmanager 0 "$guestpath" "$pid" ;;
         esac ;;
     shell)
         # A SHELL THAT ACTUALLY LOOKS AT THE GUEST.
@@ -652,7 +698,7 @@ case "$mode" in
         guest /LF/Base/bin/VideoDaemon 750 2>&1 | sed -u 's/^/[vd] /' &
         sleep 1
         echo "=== AppManager ==="
-        guest /LF/Base/bin/AppManager ;;
+        run_appmanager 1 ;;
     front)
         # FRONT END ONLY — nothing boots until the user asks for it.
         #

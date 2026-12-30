@@ -2837,14 +2837,80 @@ static void drel(const char *in, char *out, size_t n, int drop_drive)
 	out[i] = 0;
 }
 
+/* The command line up to the guest program, kept so guest_alive() can start
+ * another AppManager with the same environment. */
+static char g_guest_cmd[4096];
+static int  g_guest_home;       /* this run started at the home screen */
+static int  g_guest_clean;      /* a clean-launched title is running */
+
+static pid_t win_start_guest(char *cmd)
+{
+	STARTUPINFOA si;
+	PROCESS_INFORMATION pi;
+
+	/* THE GUEST MUST HAVE SOMEWHERE TO WRITE. CREATE_NO_WINDOW alone leaves
+	 * the child with no console and no standard handles, so every guest
+	 * write() to stdout fails — and AppManager, four hundred log lines
+	 * chattier than anything else here, gives up and exits within seconds.
+	 * That looks exactly like "the emulator cannot start" and is not.
+	 * So hand it a real file: $TADPOLE_DIR/guest.log, inheritable, as both
+	 * stdout and stderr. It is the Windows spelling of the POSIX path's
+	 * pipe-or-/dev/null, and it doubles as the log a user can send us. */
+	{
+		SECURITY_ATTRIBUTES sa;
+		char logp[700];
+		HANDLE lh;
+
+		memset(&sa, 0, sizeof(sa));
+		sa.nLength = sizeof(sa);
+		sa.bInheritHandle = TRUE;
+		snprintf(logp, sizeof(logp), "%s/guest.log", g_dir);
+		lh = CreateFileA(logp, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+		                 &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+		if (lh == INVALID_HANDLE_VALUE)
+			lh = CreateFileA("NUL", GENERIC_WRITE, 0, &sa, OPEN_EXISTING, 0, NULL);
+
+		/* WITH DEBUG ON, THE GUEST GETS A CONSOLE OF ITS OWN. AppManager is
+		 * four hundred lines of boot chatter and the single most useful
+		 * artefact when a title misbehaves; watching it arrive live is worth
+		 * a window, and it is what "debug level 1" means everywhere else in
+		 * this program. Quiet by default: a console per launch would be
+		 * noise for someone who only wants to play. The log file is written
+		 * either way, so nothing is lost by choosing the quiet one. */
+		int console = ui_cfg()->debug_level >= 1;
+		memset(&si, 0, sizeof(si));
+		si.cb = sizeof(si);
+		if (!console) {
+			si.dwFlags    = STARTF_USESTDHANDLES;
+			si.hStdInput  = NULL;
+			si.hStdOutput = lh;
+			si.hStdError  = lh;
+		}
+		memset(&pi, 0, sizeof(pi));
+		if (!CreateProcessA(NULL, cmd, NULL, NULL, !console,
+		                    console ? CREATE_NEW_CONSOLE : CREATE_NO_WINDOW,
+		                    NULL, g_projdir, &si, &pi)) {
+			if (lh != INVALID_HANDLE_VALUE) CloseHandle(lh);
+			fprintf(stderr, "tadpole-view: glasspole would not start "
+			        "(GetLastError %lu)\n", (unsigned long)GetLastError());
+			ui_status("glasspole would not start — is it built?");
+			return -1;
+		}
+		if (lh != INVALID_HANDLE_VALUE) CloseHandle(lh);
+	}
+	CloseHandle(pi.hThread);
+	if (g_guest_h)
+		CloseHandle(g_guest_h);
+	g_guest_h = pi.hProcess;
+	return (pid_t)pi.dwProcessId;
+}
+
 static pid_t spawn_script(const char *script, char *const argv[], int as_guest,
                           int *outfd, int silent)
 {
 	char R[1024], dir[600], cmd[4096];
 	const char *prog = NULL;
 	int i, n;
-	STARTUPINFOA si;
-	PROCESS_INFORMATION pi;
 
 	(void)silent;
 	if (outfd) *outfd = -1;
@@ -2998,79 +3064,84 @@ static pid_t spawn_script(const char *script, char *const argv[], int as_guest,
 		n += snprintf(cmd + n, sizeof(cmd) - n, " -E TADPOLE_GL_DUMPFRAME=1");
 	if (ui_cfg()->gl_dumptex)
 		n += snprintf(cmd + n, sizeof(cmd) - n, " -E TADPOLE_GL_DUMPTEX=1");
+	snprintf(g_guest_cmd, sizeof(g_guest_cmd), "%s", cmd);
+	g_guest_home = !strcmp(prog, "/LF/Base/bin/AppManager");
+	g_guest_clean = 0;
+	{
+		/* tadpole.sh empties the guest's /tmp at every start and nothing
+		 * does here, so a request left by an earlier run has to go. */
+		char bam[1200];
+		snprintf(bam, sizeof(bam), "%s/runtime/sysroot/tmp/bam-wrapper", g_projdir);
+		chmod(bam, 0666);
+		remove(bam);
+		/* No tslib: see the note in tadpole.sh. Loading and unloading it
+		 * crashes the guest's linker on some boots. */
+		snprintf(bam, sizeof(bam), "%s/runtime/sysroot/flags/notslib", g_projdir);
+		{ FILE *nf = fopen(bam, "w"); if (nf) fclose(nf); }
+	}
 	n += snprintf(cmd + n, sizeof(cmd) - n, " %s", prog);
 	if (argstart)
 		for (i = argstart; argv[i] && n < (int)sizeof(cmd) - 2; i++)
 			n += snprintf(cmd + n, sizeof(cmd) - n, " %s", argv[i]);
 
-	/* THE GUEST MUST HAVE SOMEWHERE TO WRITE. CREATE_NO_WINDOW alone leaves
-	 * the child with no console and no standard handles, so every guest
-	 * write() to stdout fails — and AppManager, four hundred log lines
-	 * chattier than anything else here, gives up and exits within seconds.
-	 * That looks exactly like "the emulator cannot start" and is not.
-	 * So hand it a real file: $TADPOLE_DIR/guest.log, inheritable, as both
-	 * stdout and stderr. It is the Windows spelling of the POSIX path's
-	 * pipe-or-/dev/null, and it doubles as the log a user can send us. */
-	{
-		SECURITY_ATTRIBUTES sa;
-		char logp[700];
-		HANDLE lh;
-
-		memset(&sa, 0, sizeof(sa));
-		sa.nLength = sizeof(sa);
-		sa.bInheritHandle = TRUE;
-		snprintf(logp, sizeof(logp), "%s/guest.log", g_dir);
-		lh = CreateFileA(logp, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-		                 &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-		if (lh == INVALID_HANDLE_VALUE)
-			lh = CreateFileA("NUL", GENERIC_WRITE, 0, &sa, OPEN_EXISTING, 0, NULL);
-
-		/* WITH DEBUG ON, THE GUEST GETS A CONSOLE OF ITS OWN. AppManager is
-		 * four hundred lines of boot chatter and the single most useful
-		 * artefact when a title misbehaves; watching it arrive live is worth
-		 * a window, and it is what "debug level 1" means everywhere else in
-		 * this program. Quiet by default: a console per launch would be
-		 * noise for someone who only wants to play. The log file is written
-		 * either way, so nothing is lost by choosing the quiet one. */
-		int console = ui_cfg()->debug_level >= 1;
-		memset(&si, 0, sizeof(si));
-		si.cb = sizeof(si);
-		if (!console) {
-			si.dwFlags    = STARTF_USESTDHANDLES;
-			si.hStdInput  = NULL;
-			si.hStdOutput = lh;
-			si.hStdError  = lh;
-		}
-		memset(&pi, 0, sizeof(pi));
-		if (!CreateProcessA(NULL, cmd, NULL, NULL, !console,
-		                    console ? CREATE_NEW_CONSOLE : CREATE_NO_WINDOW,
-		                    NULL, g_projdir, &si, &pi)) {
-			if (lh != INVALID_HANDLE_VALUE) CloseHandle(lh);
-			fprintf(stderr, "tadpole-view: glasspole would not start "
-			        "(GetLastError %lu)\n", (unsigned long)GetLastError());
-			ui_status("glasspole would not start — is it built?");
-			return -1;
-		}
-		if (lh != INVALID_HANDLE_VALUE) CloseHandle(lh);
-	}
-	CloseHandle(pi.hThread);
-	if (g_guest_h)
-		CloseHandle(g_guest_h);
-	g_guest_h = pi.hProcess;
-	return (pid_t)pi.dwProcessId;
+	return win_start_guest(cmd);
 }
 
 static int guest_external(void) { return 0; }
 
+/* AppManager exits 42 to be started again. With a /tmp/bam-wrapper left behind
+ * it wants the title named there run in a fresh process (CleanLaunch=1 in its
+ * meta.inf, LeapSchool Reading for one); after that title, the home screen
+ * comes back. run_appmanager() in tadpole.sh is the same thing for Linux. */
+static int guest_relaunch(void)
+{
+	char path[1200], cmd[4096], app[512], player[32] = "0";
+	FILE *f;
+	int got = 0;
+
+	if (!g_guest_home)
+		return 0;
+	snprintf(path, sizeof(path), "%s/runtime/sysroot/tmp/bam-wrapper", g_projdir);
+	if (!g_guest_clean && (f = fopen(path, "r"))) {
+		got = fscanf(f, "%*s %511s %31s", app, player) >= 1 &&
+		      !strncmp(app, "/LF/", 4);
+		fclose(f);
+	}
+	/* Left in place while the title runs: the new AppManager looks for the
+	 * file to know it IS the clean launch, and asks for another without it. */
+	if (g_guest_clean) {
+		chmod(path, 0666);      /* it is written read-only */
+		remove(path);
+	}
+	if (got) {
+		snprintf(path, sizeof(path), "%s/runtime/sysroot/tmp/play_trans_clean", g_projdir);
+		if (remove(path) == 0) {
+			snprintf(path, sizeof(path), "%s/runtime/sysroot/tmp/clean_ready", g_projdir);
+			if ((f = fopen(path, "w"))) fclose(f);
+		}
+		snprintf(cmd, sizeof(cmd), "%s /LF/Base/bin/AppManager %s %s",
+		         g_guest_cmd, app, player);
+	} else if (g_guest_clean) {
+		snprintf(cmd, sizeof(cmd), "%s /LF/Base/bin/AppManager", g_guest_cmd);
+	} else {
+		return 0;
+	}
+	g_guest_clean = got;
+	return win_start_guest(cmd) > 0;
+}
+
 static int guest_alive(void)
 {
+	DWORD code = 0;
+
 	if (!g_guest_h)
 		return 0;
 	if (WaitForSingleObject(g_guest_h, 0) == WAIT_TIMEOUT)
 		return 1;
+	GetExitCodeProcess(g_guest_h, &code);
 	CloseHandle(g_guest_h);
 	g_guest_h = NULL;
-	return 0;
+	return code == 42 && guest_relaunch();
 }
 
 static void guest_stop(void)
